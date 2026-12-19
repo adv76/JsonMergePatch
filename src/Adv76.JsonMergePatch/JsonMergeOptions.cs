@@ -17,6 +17,14 @@ public sealed class JsonMergeOptions
     /// Defaults to <see cref="JsonMergeSecurityPolicy.AllowPatching"/>.
     /// </remarks>
     public JsonMergeSecurityPolicy SecurityPolicy { get; set; } = JsonMergeSecurityPolicy.AllowPatching;
+
+    /// <summary>
+    /// How duplicate keys in the patch document are handled.
+    /// </summary>
+    /// <remarks>
+    /// Defaults to <see cref="JsonMergeDuplicateKeyHandling.LastWins"/>.
+    /// </remarks>
+    public JsonMergeDuplicateKeyHandling DuplicateKeyHandling { get; set; } = JsonMergeDuplicateKeyHandling.LastWins;
     
     /// <summary>
     /// The serializer options to use for the deserialization and merging operations.
