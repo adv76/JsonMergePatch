@@ -1,3 +1,5 @@
+using System.Text.Json;
+
 namespace Adv76.JsonMergePatch;
 
 internal readonly record struct StagedError(string Path, string Message);
@@ -10,20 +12,38 @@ internal sealed class JsonMergeState
 {
     private readonly JsonMergeDuplicateKeyHandling _handling;
     private readonly Stack<ObjectScope> _scopes = new();
+    private readonly List<string> _path = [];
 
     private List<JsonMergePatchOperation>? _operations;
     private List<StagedError>? _errors;
 
-    public JsonMergeState(JsonMergeDuplicateKeyHandling handling)
+    public JsonMergeState(JsonMergeOptions? mergeOptions = null)
     {
-        if (handling is not (JsonMergeDuplicateKeyHandling.LastWins
+        Options = mergeOptions ?? JsonMergeOptions.Default;
+        JsonOptions = Options.JsonSerializerOptions ?? JsonSerializerOptions.Default;
+        _handling = Options.DuplicateKeyHandling;
+
+        if (_handling is not (JsonMergeDuplicateKeyHandling.LastWins
             or JsonMergeDuplicateKeyHandling.Reject))
         {
-            throw new ArgumentOutOfRangeException(nameof(handling), handling, null);
+            throw new ArgumentOutOfRangeException(nameof(mergeOptions), _handling, null);
         }
-
-        _handling = handling;
     }
+
+    /// <summary>
+    /// Gets the options used for the merge patch.
+    /// </summary>
+    public JsonMergeOptions Options { get; }
+
+    /// <summary>
+    /// Gets the resolved serializer options used for the merge patch.
+    /// </summary>
+    public JsonSerializerOptions JsonOptions { get; }
+
+    /// <summary>
+    /// Gets the dotted path to the member currently being parsed.
+    /// </summary>
+    public string CurrentPath => string.Join('.', _path);
 
     /// <summary>
     /// Gets the ordered operations for the completed merge patch.
@@ -146,10 +166,9 @@ internal sealed class JsonMergeState
     /// <see langword="false"/> when the member is a rejected duplicate and
     /// its value must be skipped.
     /// </returns>
-    public bool TryBeginMember(object key, string path)
+    public bool TryBeginMember(object key)
     {
         ArgumentNullException.ThrowIfNull(key);
-        ArgumentNullException.ThrowIfNull(path);
 
         var scope = GetActiveScope();
         if (scope.CurrentMember is not null)
@@ -157,12 +176,15 @@ internal sealed class JsonMergeState
             throw new InvalidOperationException("The current member has not been ended.");
         }
 
+        var segment = key.ToString() ?? string.Empty;
+
         if (_handling == JsonMergeDuplicateKeyHandling.LastWins)
         {
             var changes = new MemberChanges(scope.NextOrder++);
 
             scope.Members[key] = changes;
             scope.CurrentMember = changes;
+            _path.Add(segment);
             return true;
         }
 
@@ -170,12 +192,13 @@ internal sealed class JsonMergeState
 
         if (!scope.Members.TryAdd(key, newMember))
         {
-            RecordDuplicate(scope, key, path);
+            RecordDuplicate(scope, key, GetMemberPath(segment));
             return false;
         }
 
         scope.NextOrder++;
         scope.CurrentMember = newMember;
+        _path.Add(segment);
         return true;
     }
 
@@ -191,6 +214,7 @@ internal sealed class JsonMergeState
         }
 
         scope.CurrentMember = null;
+        _path.RemoveAt(_path.Count - 1);
     }
 
     /// <summary>
@@ -202,7 +226,15 @@ internal sealed class JsonMergeState
     }
 
     /// <summary>
-    /// Stages an error for the current member.
+    /// Stages an error for the current member at the current path.
+    /// </summary>
+    public void AddError(string message)
+    {
+        AddError(CurrentPath, message);
+    }
+
+    /// <summary>
+    /// Stages an error for the current member at the specified path.
     /// </summary>
     public void AddError(string path, string message)
     {
@@ -212,6 +244,13 @@ internal sealed class JsonMergeState
         var member = GetCurrentMember();
         member.Errors ??= [];
         member.Errors.Add(new StagedError(path, message));
+    }
+
+    private string GetMemberPath(string segment)
+    {
+        return _path.Count == 0
+            ? segment
+            : string.Join('.', [.. _path, segment]);
     }
 
     private ObjectScope CurrentScope => _scopes.Peek();
