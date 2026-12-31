@@ -79,22 +79,12 @@ public static partial class JsonMergePatcher
         mergeOptions ??= JsonMergeOptions.Default;
 
         var jsonOptions = mergeOptions.JsonSerializerOptions ?? JsonSerializerOptions.Default;
-        var state = new JsonMergeState(mergeOptions.DuplicateKeyHandling);
-        var errors = new List<StagedError>();
 
         var reader = new Utf8JsonReader(patchBytes);
         reader.Read();
 
         var typeInfo = jsonOptions.GetTypeInfo(obj.GetType());
-        if (typeInfo.Kind is JsonTypeInfoKind.Object)
-        {
-            SafeApplyToObject(ref reader, ref obj, typeInfo, [], mergeOptions, jsonOptions, state);
-        }
-        else if (typeInfo.Kind is JsonTypeInfoKind.Dictionary)
-        {
-            SafeApplyToDictionary(ref reader, ref obj, typeInfo, [], mergeOptions, jsonOptions, state);
-        }
-        else if (typeInfo.Kind is JsonTypeInfoKind.Enumerable or JsonTypeInfoKind.None)
+        if (typeInfo.Kind is JsonTypeInfoKind.Enumerable or JsonTypeInfoKind.None)
         {
             var converter = jsonOptions.GetConverter(typeof(T));
 
@@ -103,25 +93,36 @@ public static partial class JsonMergePatcher
                 var value = ReadValueWithConverter(ref reader, converter, typeof(T), jsonOptions);
 
                 obj = (T)value!;
+                
+                return JsonMergePatchResult.Success;
             }
             catch (Exception e)
             {
-                errors.Add(new StagedError("~", $"Invalid value for this property. {e.Message}"));
+                return JsonMergePatchResult.Fail(new Dictionary<string, string[]>(StringComparer.Ordinal)
+                {
+                    ["~"] = [$"Invalid value for this property. {e.Message}"]
+                });
             }
+        }
+
+        var state = new JsonMergeState(mergeOptions.DuplicateKeyHandling);
+
+        if (typeInfo.Kind is JsonTypeInfoKind.Object)
+        {
+            SafeApplyToObject(ref reader, ref obj, typeInfo, [], mergeOptions, jsonOptions, state);
+        }
+        else if (typeInfo.Kind is JsonTypeInfoKind.Dictionary)
+        {
+            SafeApplyToDictionary(ref reader, ref obj, typeInfo, [], mergeOptions, jsonOptions, state);
         }
         else
         {
             throw new InvalidOperationException($"JsonTypeInfoKind {typeInfo.Kind} is not allowed.");
         }
 
-        if (typeInfo.Kind is JsonTypeInfoKind.Object or JsonTypeInfoKind.Dictionary)
+        if (state.Errors.Count > 0)
         {
-            errors.AddRange(state.Errors);
-        }
-
-        if (errors.Count > 0)
-        {
-            var groupedErrors = errors
+            var groupedErrors = state.Errors
                 .GroupBy(error => error.Path, StringComparer.Ordinal)
                 .ToDictionary(
                     group => group.Key,
@@ -131,12 +132,9 @@ public static partial class JsonMergePatcher
             return JsonMergePatchResult.Fail(groupedErrors);
         }
 
-        if (typeInfo.Kind is JsonTypeInfoKind.Object or JsonTypeInfoKind.Dictionary)
+        foreach (var op in state.Operations)
         {
-            foreach (var op in state.Operations)
-            {
-                op.Apply();
-            }
+            op.Apply();
         }
 
         return JsonMergePatchResult.Success;
