@@ -16,5 +16,6 @@ Register it when configuring OpenAPI:
 Endpoints with body type of `JsonMergePatchDocument<T>` get a merge-patch
 request body schema in the OpenAPI document. 
 - All properties are optional and nullable.
-- Properties block from patching via security policies are hidden.
+- Properties blocked from patching via security policies are hidden.
 - Nested objects recurse into their own patch schemas.
+- Dictionary values that are objects use their own patch schemas.

@@ -30,3 +30,13 @@ A simple example of patching this object:
     """);
 
 If the patch succeeded, `result.Succeeded` will equal `true` and `obj` will have the `"Int0"` and `"String0"` properties updated to the corresponding values.
+
+## Options
+
+Use `JsonMergeOptions` to customize patching:
+
+- `SecurityPolicy` defaults to `JsonMergeSecurityPolicy.AllowPatching`. Use `JsonMergeOptions.Strict` or `[JsonMergePropertySecurity]` to restrict which properties can be patched.
+- `DuplicateKeyHandling` defaults to `JsonMergeDuplicateKeyHandling.LastWins`. Use `Reject` to fail when a property is specified more than once.
+- `JsonSerializerOptions` sets the serializer options used for patching.
+
+See the [documentation](https://adv76.github.io/JsonMergePatch/) for behavior details.

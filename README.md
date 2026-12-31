@@ -5,7 +5,10 @@ Json Merge Patch RFC 7396 for .NET
 | Packages | Version |
 |----------|---------|
 | Adv76.JsonMergePatch | [![Nuget Badge](https://img.shields.io/nuget/v/Adv76.JsonMergePatch?style=flat)](https://www.nuget.org/packages/Adv76.JsonMergePatch) |
-| Adv76.AspNetCore.JsonMergePatch | [![Nuget Badge](https://img.shields.io/nuget/v/Adv76.AspNetCore.JsonMergePatch?style=flat)](https://www.nuget.org/packages/Adv76.AspNetCore.JsonMergePatch)  
+| Adv76.AspNetCore.JsonMergePatch | [![Nuget Badge](https://img.shields.io/nuget/v/Adv76.AspNetCore.JsonMergePatch?style=flat)](https://www.nuget.org/packages/Adv76.AspNetCore.JsonMergePatch) |
+| Adv76.AspNetCore.JsonMergePatch.OpenApi | [![Nuget Badge](https://img.shields.io/nuget/v/Adv76.AspNetCore.JsonMergePatch.OpenApi?style=flat)](https://www.nuget.org/packages/Adv76.AspNetCore.JsonMergePatch.OpenApi) |
+
+Packages target .NET 10 and .NET 11.
 
 ## Usage
 
@@ -39,6 +42,16 @@ A simple example of patching this object:
     """);
 
 If the patch succeeded, `result.Succeeded` will equal `true` and `obj` will have the `"Int0"` and `"String0"` properties updated to the corresponding values.
+
+### Options
+
+Pass `JsonMergeOptions` to control patch behavior:
+
+- `SecurityPolicy` controls which properties can be patched. It defaults to `AllowPatching`; use `JsonMergeOptions.Strict` or `[JsonMergePropertySecurity]` to restrict properties.
+- `DuplicateKeyHandling` controls how duplicate properties in the patch document are handled. It defaults to `LastWins`; use `Reject` to fail the patch instead.
+- `JsonSerializerOptions` customizes serialization and deserialization.
+
+See the [documentation](https://adv76.github.io/JsonMergePatch/) for details.
 
 ### ASP.NET Core
 
