@@ -1,8 +1,6 @@
 using System.Collections;
-using System.Reflection;
 using System.Text;
 using System.Text.Json;
-using System.Text.Json.Serialization;
 using System.Text.Json.Serialization.Metadata;
 
 namespace Adv76.JsonMergePatch;
@@ -81,9 +79,8 @@ public static partial class JsonMergePatcher
         mergeOptions ??= JsonMergeOptions.Default;
 
         var jsonOptions = mergeOptions.JsonSerializerOptions ?? JsonSerializerOptions.Default;
-
-        var errors = new ErrorDictionary();
-        var ops = new List<JsonMergePatchOperation>();
+        var state = new JsonMergeState(mergeOptions.DuplicateKeyHandling);
+        var errors = new List<StagedError>();
 
         var reader = new Utf8JsonReader(patchBytes);
         reader.Read();
@@ -91,11 +88,11 @@ public static partial class JsonMergePatcher
         var typeInfo = jsonOptions.GetTypeInfo(obj.GetType());
         if (typeInfo.Kind is JsonTypeInfoKind.Object)
         {
-            SafeApplyToObject(ref reader, ref obj, ref errors, ref ops, typeInfo, [], mergeOptions, jsonOptions);
+            SafeApplyToObject(ref reader, ref obj, typeInfo, [], mergeOptions, jsonOptions, state);
         }
         else if (typeInfo.Kind is JsonTypeInfoKind.Dictionary)
         {
-            SafeApplyToDictionary(ref reader, ref obj, ref errors, ref ops, typeInfo, [], mergeOptions, jsonOptions);
+            SafeApplyToDictionary(ref reader, ref obj, typeInfo, [], mergeOptions, jsonOptions, state);
         }
         else if (typeInfo.Kind is JsonTypeInfoKind.Enumerable or JsonTypeInfoKind.None)
         {
@@ -109,7 +106,7 @@ public static partial class JsonMergePatcher
             }
             catch (Exception e)
             {
-                errors.Add("~", $"Invalid value for this property. {e.Message}");
+                errors.Add(new StagedError("~", $"Invalid value for this property. {e.Message}"));
             }
         }
         else
@@ -117,27 +114,43 @@ public static partial class JsonMergePatcher
             throw new InvalidOperationException($"JsonTypeInfoKind {typeInfo.Kind} is not allowed.");
         }
 
-        if (errors.Count > 0)
+        if (typeInfo.Kind is JsonTypeInfoKind.Object or JsonTypeInfoKind.Dictionary)
         {
-            return JsonMergePatchResult.Fail(errors.ToArrayDictionary());
+            errors.AddRange(state.Errors);
         }
 
-        foreach (var op in ops)
+        if (errors.Count > 0)
         {
-            op.Apply();
+            var groupedErrors = errors
+                .GroupBy(error => error.Path, StringComparer.Ordinal)
+                .ToDictionary(
+                    group => group.Key,
+                    group => group.Select(error => error.Message).ToArray(),
+                    StringComparer.Ordinal);
+
+            return JsonMergePatchResult.Fail(groupedErrors);
+        }
+
+        if (typeInfo.Kind is JsonTypeInfoKind.Object or JsonTypeInfoKind.Dictionary)
+        {
+            foreach (var op in state.Operations)
+            {
+                op.Apply();
+            }
         }
 
         return JsonMergePatchResult.Success;
     }
 
     private static void SafeApplyToDictionary<TDict>(ref Utf8JsonReader reader, ref TDict dictionary,
-        ref ErrorDictionary errors, ref List<JsonMergePatchOperation> ops, JsonTypeInfo typeInfo,
-        string[] path, JsonMergeOptions mergeOptions, JsonSerializerOptions jsonOptions)
+        JsonTypeInfo typeInfo, string[] path, JsonMergeOptions mergeOptions,
+        JsonSerializerOptions jsonOptions, JsonMergeState state)
     {
         ArgumentNullException.ThrowIfNull(dictionary);
 
+        state.BeginObject();
         reader.Read();
-        
+
         if (typeInfo.KeyType is null)
         {
             throw new InvalidOperationException("TypeInfo.KeyType is null on a dictionary.");
@@ -150,21 +163,24 @@ public static partial class JsonMergePatcher
 
         var keyConverter = jsonOptions.GetConverter(typeInfo.KeyType);
         var elementConverter = jsonOptions.GetConverter(typeInfo.ElementType);
-        
         var elementTypeInfo = jsonOptions.GetTypeInfo(typeInfo.ElementType);
-        
+
         while (reader.TokenType is not JsonTokenType.EndObject)
         {
-            object? key = null;
+            if (reader.TokenType is not JsonTokenType.PropertyName)
+            {
+                throw new InvalidOperationException("Invalid JSON. Expected property name.");
+            }
 
+            object? key;
             try
             {
-                key = ReadValueAsPropertyNameWithConverter(ref reader, keyConverter, typeInfo.KeyType, jsonOptions);
+                key = ReadValueAsPropertyNameWithConverter(
+                    ref reader, keyConverter, typeInfo.KeyType, jsonOptions);
             }
             catch (Exception e)
             {
-                errors.Add(GetPropertyPath(path),
-                    $"Invalid key value in this dictionary. {e.Message}");
+                throw new InvalidOperationException("Dictionary key cannot be null.", e);
             }
 
             if (key is null)
@@ -172,21 +188,26 @@ public static partial class JsonMergePatcher
                 throw new InvalidOperationException("Dictionary key cannot be null.");
             }
 
+            var keyPath = key.ToString()!;
+
+            if (!state.TryBeginMember(key, GetPropertyPath(path, keyPath)))
+            {
+                reader.Skip();
+                reader.Read();
+                continue;
+            }
+
             reader.Read();
 
             if (reader.TokenType is JsonTokenType.Null)
             {
-                ops.Add(new JsonMergePatchOperation((IDictionary)dictionary, key, (object?)null));
-
-
-                reader.Read();
-
-                continue;
+                state.AddOperation(new JsonMergePatchOperation((IDictionary)dictionary, key, (object?)null));
             }
-            
-            if (elementTypeInfo.Kind is JsonTypeInfoKind.Object)
+            else if (elementTypeInfo.Kind is JsonTypeInfoKind.Object)
             {
-                var existing = ((IDictionary)dictionary).Contains(key) ? ((IDictionary)dictionary)[key] : null;
+                var existing = ((IDictionary)dictionary).Contains(key)
+                    ? ((IDictionary)dictionary)[key]
+                    : null;
 
                 if (existing is null)
                 {
@@ -194,81 +215,103 @@ public static partial class JsonMergePatcher
 
                     if (newValue is null)
                     {
-                        var pathString = GetPropertyPath(path, key.ToString());
-                        
-                        errors.Add(pathString,
-                            $"Property {pathString} is null and cannot be created.");
-
+                        var pathString = GetPropertyPath(path, keyPath);
+                        state.AddError(pathString,
+                            $"Property '{pathString}' is null and cannot be created.");
                         reader.Skip();
-                        reader.Read();
-
-                        continue;
                     }
+                    else
+                    {
+                        existing = newValue;
 
-                    existing = newValue;
+                        SafeApplyToObject(ref reader, ref existing, elementTypeInfo,
+                            [..path, keyPath], mergeOptions, jsonOptions, state);
+
+                        state.AddOperation(new JsonMergePatchOperation(
+                            (IDictionary)dictionary, key, existing));
+                    }
                 }
-                
-                SafeApplyToObject(ref reader, ref existing, ref errors, ref ops, elementTypeInfo, [..path, key.ToString()], mergeOptions, jsonOptions);
-                
-                ops.Add(new JsonMergePatchOperation((IDictionary)dictionary, key, existing));
+                else
+                {
+                    SafeApplyToObject(ref reader, ref existing, elementTypeInfo,
+                        [..path, keyPath], mergeOptions, jsonOptions, state);
+
+                    state.AddOperation(new JsonMergePatchOperation(
+                        (IDictionary)dictionary, key, existing));
+                }
             }
             else if (elementTypeInfo.Kind is JsonTypeInfoKind.Dictionary)
             {
-                var existing = ((IDictionary)dictionary).Contains(key) ? ((IDictionary)dictionary)[key] : null;
+                var existing = ((IDictionary)dictionary).Contains(key)
+                    ? ((IDictionary)dictionary)[key]
+                    : null;
 
                 if (existing is null)
                 {
                     var newValue = elementTypeInfo.CreateObject?.Invoke();
+
                     if (newValue is null)
                     {
-                        var pathString = GetPropertyPath(path, key.ToString());
-                        
-                        errors.Add(pathString,
-                            $"Property {pathString} is null and cannot be created.");
-
+                        var pathString = GetPropertyPath(path, keyPath);
+                        state.AddError(pathString,
+                            $"Property '{pathString}' is null and cannot be created.");
                         reader.Skip();
-                        reader.Read();
-
-                        continue;
                     }
+                    else
+                    {
+                        existing = newValue;
 
-                    existing = newValue;
+                        SafeApplyToDictionary(ref reader, ref existing, elementTypeInfo,
+                            [..path, keyPath], mergeOptions, jsonOptions, state);
+
+                        state.AddOperation(new JsonMergePatchOperation(
+                            (IDictionary)dictionary, key, existing));
+                    }
                 }
-                
-                SafeApplyToDictionary(ref reader, ref existing, ref errors, ref ops, elementTypeInfo, [..path, key.ToString()], mergeOptions, jsonOptions);
-                
-                ops.Add(new JsonMergePatchOperation((IDictionary)dictionary, key, existing));
+                else
+                {
+                    SafeApplyToDictionary(ref reader, ref existing, elementTypeInfo,
+                        [..path, keyPath], mergeOptions, jsonOptions, state);
+
+                    state.AddOperation(new JsonMergePatchOperation(
+                        (IDictionary)dictionary, key, existing));
+                }
             }
             else if (elementTypeInfo.Kind is JsonTypeInfoKind.Enumerable or JsonTypeInfoKind.None)
             {
                 try
                 {
-                    var value = ReadValueWithConverter(ref reader, elementConverter, typeInfo.ElementType, jsonOptions);
+                    var value = ReadValueWithConverter(
+                        ref reader, elementConverter, typeInfo.ElementType, jsonOptions);
 
-                    ops.Add(new JsonMergePatchOperation((IDictionary)dictionary, key, value));
+                    state.AddOperation(new JsonMergePatchOperation((IDictionary)dictionary, key, value));
                 }
                 catch (Exception e)
                 {
-                    errors.Add("~", $"Invalid value for this property. {e.Message}");
+                    state.AddError("~", $"Invalid value for this property. {e.Message}");
                 }
             }
             else
             {
                 throw new InvalidOperationException($"JsonTypeInfoKind {typeInfo.Kind} is not allowed.");
             }
-            
+
+            state.EndMember();
             reader.Read();
         }
+
+        state.EndObject();
     }
 
     private static void SafeApplyToObject<TObj>(ref Utf8JsonReader reader, ref TObj obj,
-        ref ErrorDictionary errors, ref List<JsonMergePatchOperation> ops, JsonTypeInfo typeInfo,
-        string[] path, JsonMergeOptions mergeOptions, JsonSerializerOptions jsonOptions)
+        JsonTypeInfo typeInfo, string[] path, JsonMergeOptions mergeOptions,
+        JsonSerializerOptions jsonOptions, JsonMergeState state)
     {
         ArgumentNullException.ThrowIfNull(obj);
 
+        state.BeginObject();
         reader.Read();
-        
+
         while (reader.TokenType is not JsonTokenType.EndObject)
         {
             if (reader.TokenType is not JsonTokenType.PropertyName)
@@ -279,128 +322,147 @@ public static partial class JsonMergePatcher
             var propertyName = reader.GetString();
             if (propertyName is null)
             {
-                throw new InvalidOperationException($"Invalid JSON. Property name is null.");
+                throw new InvalidOperationException("Invalid JSON. Property name is null.");
             }
-            
+
+            var pathString = GetPropertyPath(path, propertyName);
+
+            if (!state.TryBeginMember(propertyName, pathString))
+            {
+                reader.Skip();
+                reader.Read();
+                continue;
+            }
+
             var jsonProperty = typeInfo.Properties.FirstOrDefault(x => x.Name == propertyName);
+
             if (jsonProperty is null)
             {
-                errors.Add(GetPropertyPath(path, propertyName), $"Property {GetPropertyPath(path, propertyName)} not found.");
-
+                state.AddError(pathString, $"Property '{pathString}' not found.");
                 reader.Skip();
-                reader.Read();
-
-                continue;
             }
-
-            if (jsonProperty.Set is null)
+            else if (jsonProperty.Set is null)
             {
-                var pathString = GetPropertyPath(path, propertyName);
-                
-                errors.Add(pathString,
-                    $"Property {pathString} has no setter.");
-
+                state.AddError(pathString, $"Property '{pathString}' has no setter.");
                 reader.Skip();
-                reader.Read();
-
-                continue;
-            }
-            
-            var securityPolicy = IsPropertyPatchable(jsonProperty, mergeOptions);
-            if (securityPolicy != JsonMergeSecurityPolicy.AllowPatching)
-            {
-                var pathString = GetPropertyPath(path, propertyName);
-                
-                if (securityPolicy == JsonMergeSecurityPolicy.BlockPatching)
-                {
-                    errors.Add(pathString,
-                        $"Patching {pathString} is prohibited.");
-                }
-
-                reader.Skip();
-                reader.Read();
-
-                continue;
-            }
-            
-            reader.Read();
-
-            var propertyTypeInfo = GetTypeInfo(jsonProperty);
-            if (propertyTypeInfo.Kind is JsonTypeInfoKind.Object)
-            {
-                var currentObjectValue = jsonProperty.Get?.Invoke(obj);
-                if (currentObjectValue is null)
-                {
-                    var newObjectValue = propertyTypeInfo.CreateObject?.Invoke();
-                    if (newObjectValue is null)
-                    {
-                        var pathString = GetPropertyPath(path, propertyName);
-                        
-                        errors.Add(pathString,
-                            $"Property {pathString} is null and cannot be created.");
-
-                        reader.Skip();
-                        reader.Read();
-
-                        continue;
-                    }
-                    
-                    ops.Add(new JsonMergePatchOperation(obj, newObjectValue, jsonProperty.Set));
-
-                    currentObjectValue = newObjectValue;
-                }
-                
-                SafeApplyToObject(ref reader, ref currentObjectValue, ref errors, ref ops, propertyTypeInfo, [..path, propertyName], mergeOptions, jsonOptions);
-            }
-            else if (propertyTypeInfo.Kind is JsonTypeInfoKind.Dictionary)
-            {
-                var currentDictionaryValue = jsonProperty.Get?.Invoke(obj);
-                if (currentDictionaryValue is null)
-                {
-                    var newDictionaryValue = propertyTypeInfo.CreateObject?.Invoke();
-                    if (newDictionaryValue is null)
-                    {
-                        var pathString = GetPropertyPath(path, propertyName);
-                        
-                        errors.Add(pathString,
-                            $"Property {pathString} is null and cannot be created.");
-
-                        reader.Skip();
-                        reader.Read();
-
-                        continue;
-                    }
-                    
-                    ops.Add(new JsonMergePatchOperation(obj, newDictionaryValue, jsonProperty.Set));
-
-                    
-                    currentDictionaryValue = newDictionaryValue;
-                }
-                
-                SafeApplyToDictionary(ref reader, ref currentDictionaryValue, ref errors, ref ops, propertyTypeInfo, [..path, propertyName], mergeOptions, jsonOptions);
-            }
-            else if (propertyTypeInfo.Kind is JsonTypeInfoKind.Enumerable or JsonTypeInfoKind.None)
-            {
-                var converter = jsonProperty.CustomConverter ?? jsonOptions.GetConverter(jsonProperty.PropertyType);
-
-                try
-                {
-                    var value = ReadValueWithConverter(ref reader, converter, jsonProperty.PropertyType, jsonOptions);
-
-                    ops.Add(new JsonMergePatchOperation(obj, value, jsonProperty.Set));
-                }
-                catch (Exception e)
-                {
-                    errors.Add(GetPropertyPath(path, propertyName), $"Invalid value for property {GetPropertyPath(path, propertyName)}. {e.Message}");
-                }
             }
             else
             {
-                throw new InvalidOperationException($"JsonTypeInfoKind {typeInfo.Kind} is not allowed.");
+                var securityPolicy = IsPropertyPatchable(jsonProperty, mergeOptions);
+
+                if (securityPolicy != JsonMergeSecurityPolicy.AllowPatching)
+                {
+                    if (securityPolicy == JsonMergeSecurityPolicy.BlockPatching)
+                    {
+                        state.AddError(pathString, $"Patching '{pathString}' is prohibited.");
+                    }
+
+                    reader.Skip();
+                }
+                else
+                {
+                    reader.Read();
+
+                    var propertyTypeInfo = GetTypeInfo(jsonProperty);
+
+                    if (reader.TokenType is JsonTokenType.Null)
+                    {
+                        state.AddOperation(new JsonMergePatchOperation(obj, null, jsonProperty.Set));
+                    }
+                    else if (propertyTypeInfo.Kind is JsonTypeInfoKind.Object)
+                    {
+                        var currentObjectValue = jsonProperty.Get?.Invoke(obj);
+
+                        if (currentObjectValue is null)
+                        {
+                            var newObjectValue = propertyTypeInfo.CreateObject?.Invoke();
+
+                            if (newObjectValue is null)
+                            {
+                                state.AddError(pathString,
+                                    $"Property '{pathString}' is null and cannot be created.");
+                                reader.Skip();
+                            }
+                            else
+                            {
+                                state.AddOperation(new JsonMergePatchOperation(
+                                    obj, newObjectValue, jsonProperty.Set));
+
+                                currentObjectValue = newObjectValue;
+
+                                SafeApplyToObject(ref reader, ref currentObjectValue, propertyTypeInfo,
+                                    [..path, propertyName], mergeOptions, jsonOptions, state);
+                            }
+                        }
+                        else
+                        {
+                            SafeApplyToObject(ref reader, ref currentObjectValue, propertyTypeInfo,
+                                [..path, propertyName], mergeOptions, jsonOptions, state);
+                        }
+                    }
+                    else if (propertyTypeInfo.Kind is JsonTypeInfoKind.Dictionary)
+                    {
+                        var currentDictionaryValue = jsonProperty.Get?.Invoke(obj);
+
+                        if (currentDictionaryValue is null)
+                        {
+                            var newDictionaryValue = propertyTypeInfo.CreateObject?.Invoke();
+
+                            if (newDictionaryValue is null)
+                            {
+                                state.AddError(pathString,
+                                    $"Property '{pathString}' is null and cannot be created.");
+                                reader.Skip();
+                            }
+                            else
+                            {
+                                state.AddOperation(new JsonMergePatchOperation(
+                                    obj, newDictionaryValue, jsonProperty.Set));
+
+                                currentDictionaryValue = newDictionaryValue;
+
+                                SafeApplyToDictionary(ref reader, ref currentDictionaryValue,
+                                    propertyTypeInfo, [..path, propertyName], mergeOptions,
+                                    jsonOptions, state);
+                            }
+                        }
+                        else
+                        {
+                            SafeApplyToDictionary(ref reader, ref currentDictionaryValue,
+                                propertyTypeInfo, [..path, propertyName], mergeOptions,
+                                jsonOptions, state);
+                        }
+                    }
+                    else if (propertyTypeInfo.Kind is JsonTypeInfoKind.Enumerable or JsonTypeInfoKind.None)
+                    {
+                        var converter = jsonProperty.CustomConverter
+                            ?? jsonOptions.GetConverter(jsonProperty.PropertyType);
+
+                        try
+                        {
+                            var value = ReadValueWithConverter(
+                                ref reader, converter, jsonProperty.PropertyType, jsonOptions);
+
+                            state.AddOperation(new JsonMergePatchOperation(obj, value, jsonProperty.Set));
+                        }
+                        catch (Exception e)
+                        {
+                            state.AddError(pathString,
+                                $"Invalid value for property '{pathString}'. {e.Message}");
+                        }
+                    }
+                    else
+                    {
+                        throw new InvalidOperationException($"JsonTypeInfoKind {typeInfo.Kind} is not allowed.");
+                    }
+                }
             }
 
+            state.EndMember();
             reader.Read();
         }
+
+        state.EndObject();
     }
 
     private static JsonMergeSecurityPolicy IsPropertyPatchable(JsonPropertyInfo propertyInfo,
@@ -420,7 +482,7 @@ public static partial class JsonMergePatcher
 
         return mergeOptions.SecurityPolicy;
     }
-    
+
     private static string GetPropertyPath(string[] path, string propertyName)
     {
         return string.Join('.', [..path, propertyName]);
@@ -430,5 +492,4 @@ public static partial class JsonMergePatcher
     {
         return string.Join('.', path);
     }
-
 }

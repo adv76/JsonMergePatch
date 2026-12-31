@@ -50,9 +50,24 @@ internal sealed class JsonMergeState
     }
 
     /// <summary>
-    /// Begins a new object or dictionary scope.
+    /// Begins a new object or dictionary scope using default key equality.
     /// </summary>
     public void BeginObject()
+    {
+        PushScope(new ObjectScope());
+    }
+
+    /// <summary>
+    /// Begins a new object or dictionary scope with the specified key comparer.
+    /// </summary>
+    public void BeginObject(IEqualityComparer<object> comparer)
+    {
+        ArgumentNullException.ThrowIfNull(comparer);
+
+        PushScope(new ObjectScope(comparer));
+    }
+
+    private void PushScope(ObjectScope scope)
     {
         if (_operations is not null)
         {
@@ -65,7 +80,7 @@ internal sealed class JsonMergeState
                 "An object can only be nested inside a member value.");
         }
 
-        _scopes.Push(new ObjectScope());
+        _scopes.Push(scope);
     }
 
     /// <summary>
@@ -131,7 +146,7 @@ internal sealed class JsonMergeState
     /// <see langword="false"/> when the member is a rejected duplicate and
     /// its value must be skipped.
     /// </returns>
-    public bool TryBeginMember(string key, string path)
+    public bool TryBeginMember(object key, string path)
     {
         ArgumentNullException.ThrowIfNull(key);
         ArgumentNullException.ThrowIfNull(path);
@@ -231,9 +246,9 @@ internal sealed class JsonMergeState
         }
     }
 
-    private static void RecordDuplicate(ObjectScope scope, string key, string path)
+    private static void RecordDuplicate(ObjectScope scope, object key, string path)
     {
-        scope.DuplicateKeys ??= new HashSet<string>(StringComparer.Ordinal);
+        scope.DuplicateKeys ??= new HashSet<object>(scope.KeyComparer);
         if (!scope.DuplicateKeys.Add(key))
         {
             return;
@@ -241,28 +256,31 @@ internal sealed class JsonMergeState
 
         scope.Errors ??= [];
         scope.Errors.Add(
-            new StagedError(path, $"Property {path} is specified more than once."));
+            new StagedError(path, $"Property '{path}' is specified more than once."));
     }
 
     private sealed class ObjectScope
     {
-        public Dictionary<string, MemberChanges> Members { get; } =
-            new(StringComparer.Ordinal);
+        public ObjectScope() : this(EqualityComparer<object>.Default) { }
+
+        public ObjectScope(IEqualityComparer<object> comparer)
+        {
+            KeyComparer = comparer;
+            Members = new Dictionary<object, MemberChanges>(KeyComparer);
+        }
+
+        internal IEqualityComparer<object> KeyComparer { get; }
+        public Dictionary<object, MemberChanges> Members { get; }
 
         public int NextOrder { get; set; }
         public MemberChanges? CurrentMember { get; set; }
-        public HashSet<string>? DuplicateKeys { get; set; }
+        public HashSet<object>? DuplicateKeys { get; set; }
         public List<StagedError>? Errors { get; set; }
     }
 
-    private sealed class MemberChanges
+    private sealed class MemberChanges(int order)
     {
-        public MemberChanges(int order)
-        {
-            Order = order;
-        }
-
-        public int Order { get; }
+        public int Order { get; } = order;
         public List<JsonMergePatchOperation> Operations { get; } = [];
         public List<StagedError>? Errors { get; set; }
 
