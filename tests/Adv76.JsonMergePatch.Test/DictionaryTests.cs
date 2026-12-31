@@ -60,6 +60,22 @@ public sealed class DictionaryTests
         Assert.AreEqual(99, obj.Dictionary1["newKey"]);
     }
 
+    [TestMethod]
+    public void Patch_PrimitiveDictionary_InvalidValue_ReportsMemberPath()
+    {
+        var obj = new PrimitiveDictionaryModel
+        {
+            Dictionary1 = { ["hello"] = 1 }
+        };
+        var patch = """{"Dictionary1": {"bad": "not-an-int"}}""";
+        var result = JsonMergePatcher.SafeApplyTo(ref obj, patch);
+        Assert.IsFalse(result.Succeeded);
+        Assert.IsNotNull(result.Errors);
+        Assert.IsTrue(result.Errors.ContainsKey("Dictionary1.bad"));
+        Assert.IsFalse(result.Errors.ContainsKey("~"));
+        Assert.AreEqual(1, obj.Dictionary1["hello"]);
+    }
+
     // Int-key dictionary
 
     [TestMethod]
