@@ -4,9 +4,9 @@
 
 For basic JSON Merge Patch support install `Adv76.JsonMergePatch` from nuget.org.
 
-For integrating with ASP.NET Core, install `Adv76.JsonMergePatch.AspNetCore` from nuget.org.
+For integrating with ASP.NET Core, install `Adv76.AspNetCore.JsonMergePatch` from nuget.org.
 
-For customizing OpenAPI documentation, also install `Adv76.JsonMergePatch.AspNetCore.OpenAPI` from nuget.org.
+For customizing OpenAPI documentation, also install `Adv76.AspNetCore.JsonMergePatch.OpenApi` from nuget.org.
 
 ## Usage
 
@@ -77,5 +77,8 @@ Register the transformer when configuring OpenAPI:
 
 Endpoints with body type of `JsonMergePatchDocument<T>` get a merge-patch request body schema in the OpenAPI document.
 - All properties are optional and nullable.
-- Properties block from patching via security policies are hidden.
+- Properties blocked from patching via security policies are hidden.
 - Nested objects recurse into their own patch schemas.
+- Dictionary values that are objects use their own patch schemas.
+
+See [Behaviors](behaviors.md) for details on duplicate properties, security policies, and object creation.
